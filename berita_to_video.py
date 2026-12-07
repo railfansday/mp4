@@ -11,35 +11,100 @@ from PIL import Image, ImageOps
 BERITA_FILE    = "berita.txt"
 OUTPUT_DIR     = "output"
 RAW_DIR        = os.path.join(OUTPUT_DIR, "raw")
-IMAGES_PER_SEG = 2          # gambar per segmen (kalimat)
+IMAGES_PER_SEG = 2          # gambar per segmen
 VIDEO_SIZE     = (1280, 720)
 FPS            = 24
 LANG_TTS       = "id"
-MAX_CHARS_SEG  = 500        # aman untuk gTTS
+MAX_CHARS_SEG  = 450        # aman untuk gTTS
 # -----------------------------------
 
 os.makedirs(RAW_DIR, exist_ok=True)
 
+STOPWORDS_ID = {
+    "yang", "dan", "di", "ke", "dari", "ini", "itu", "untuk", "dengan",
+    "pada", "adalah", "sebagai", "dalam", "tidak", "akan", "juga", "atau",
+    "oleh", "karena", "namun", "tetapi", "bahwa", "seperti", "hingga",
+    "secara", "lebih", "sangat", "bisa", "dapat", "telah", "sudah", "mereka",
+    "kita", "kami", "nya", "pun", "agar", "saat", "ketika", "antara",
+}
+
+
+def clean_markdown(text: str) -> str:
+    """Bersihkan simbol Markdown agar tidak ikut dibaca oleh gTTS."""
+    text = re.sub(r"^#{1,6}\s*", "", text)
+    text = re.sub(r"\*\*(.*?)\*\*", r"\1", text)
+    text = re.sub(r"\*(.*?)\*", r"\1", text)
+    text = re.sub(r"`(.*?)`", r"\1", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    return text
+
+
+def auto_query(text: str) -> str:
+    """Ambil 4-6 kata kunci penting dari teks sebagai query gambar."""
+    words = re.findall(r"[A-Za-z0-9À-ÿ]+", text)
+    keywords = [w for w in words if w.lower() not in STOPWORDS_ID and len(w) > 2]
+    selected = keywords[:6] if keywords else words[:5]
+    return " ".join(selected) if selected else "ilustrasi berita"
+
+
+def split_text_chunks(text: str, max_chars: int = MAX_CHARS_SEG) -> list[str]:
+    """Pecah paragraf panjang per kalimat agar tidak melebihi batas gTTS."""
+    if len(text) <= max_chars:
+        return [text]
+
+    sentences = re.split(r"(?<=[.!?])\s+", text)
+    chunks = []
+    current = ""
+
+    for sent in sentences:
+        if not sent:
+            continue
+        if len(current) + len(sent) + 1 <= max_chars:
+            current = f"{current} {sent}".strip()
+        else:
+            if current:
+                chunks.append(current)
+            if len(sent) <= max_chars:
+                current = sent
+            else:
+                for i in range(0, len(sent), max_chars):
+                    chunks.append(sent[i:i + max_chars].strip())
+                current = ""
+
+    if current:
+        chunks.append(current)
+    return chunks
+
 
 # ========== 1. BACA BERITA ==========
 def load_segments(path=BERITA_FILE):
-    """Baca: teks|query (1 baris 1 segmen)."""
+    """Baca format 'teks|query' maupun artikel teks/Markdown biasa."""
     if not os.path.exists(path):
         raise FileNotFoundError(f"{path} tidak ditemukan.")
+
     segs = []
     with open(path, encoding="utf-8") as f:
-        for i, line in enumerate(f, 1):
-            line = line.strip()
-            if not line or line.startswith("#"):
+        for i, raw_line in enumerate(f, 1):
+            line = raw_line.strip()
+            if not line or set(line) <= {"-", "=", "_"}:
                 continue
-            if "|" not in line:
-                print(f"⚠️ Baris {i} dilewati (tanpa '|'): {line[:40]}...")
-                continue
-            teks, query = [x.strip() for x in line.split("|", 1)]
-            if not teks or not query:
-                print(f"⚠️ Baris {i} kosong salah satu sisi, dilewati.")
-                continue
-            segs.append((teks, query))
+
+            if "|" in line:
+                teks, query = [x.strip() for x in line.split("|", 1)]
+                teks = clean_markdown(teks)
+                if not teks:
+                    continue
+                if not query:
+                    query = auto_query(teks)
+                for chunk in split_text_chunks(teks):
+                    segs.append((chunk, query))
+            else:
+                teks = clean_markdown(line)
+                if not teks:
+                    continue
+                for chunk in split_text_chunks(teks):
+                    segs.append((chunk, auto_query(chunk)))
+
     if not segs:
         raise ValueError("Tidak ada segmen valid di berita.txt")
     return segs
@@ -53,7 +118,7 @@ def download_images(query, folder, max_num=IMAGES_PER_SEG):
         downloader_threads=2,
         feeder_threads=1,
         parser_threads=1,
-        log_level=40,  # hanya warning
+        log_level=40,
     )
     try:
         crawler.crawl(keyword=query, max_num=max_num)
@@ -62,6 +127,7 @@ def download_images(query, folder, max_num=IMAGES_PER_SEG):
     imgs = sorted([
         os.path.join(folder, f) for f in os.listdir(folder)
         if f.lower().endswith((".jpg", ".jpeg", ".png", ".webp"))
+        and not f.endswith("_fit.jpg")
     ])
     return imgs
 
@@ -95,9 +161,8 @@ def build_segment(teks, query, seg_idx):
     print(f"      → {len(imgs)} gambar")
 
     # 2) TTS
-    teks_tts = teks[:MAX_CHARS_SEG]
     audio_path = os.path.join(RAW_DIR, f"a_{seg_idx}.mp3")
-    gTTS(text=teks_tts, lang=LANG_TTS, slow=False).save(audio_path)
+    gTTS(text=teks, lang=LANG_TTS, slow=False).save(audio_path)
     audio = AudioFileClip(audio_path)
 
     # 3) Gabung gambar, durasi = audio / n
@@ -144,7 +209,7 @@ def main():
         fps=FPS,
         codec="libx264",
         audio_codec="aac",
-        preset="ultrafast",   # ganti "medium" kalau mau kualitas lebih baik
+        preset="ultrafast",
         threads=2,
     )
     print(f"\n✅ Selesai: {out_path}")
